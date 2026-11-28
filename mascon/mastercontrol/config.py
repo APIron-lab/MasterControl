@@ -34,9 +34,20 @@ class AiProviderConfig:
 
 
 @dataclass(slots=True)
+class AiProfileConfig:
+    type: str = "ollama"
+    label: str = ""
+    model: str = ""
+    model_path: str = ""
+    command: str = ""
+    base_url: str = ""
+
+
+@dataclass(slots=True)
 class AiConfig:
     default_provider: str = "codex"
     fallback_provider: str = "local"
+    default_profile: str = ""
     default_task_provider: dict[str, str] = field(
         default_factory=lambda: {
             "review": "claude",
@@ -51,6 +62,7 @@ class AiConfig:
             "local": AiProviderConfig(type="ollama", command="ollama", model="qwen3-coder", enabled=True),
         }
     )
+    profiles: dict[str, AiProfileConfig] = field(default_factory=dict)
 
 
 DEFAULT_CONFIG_TOML = """profile = \"default\"
@@ -64,6 +76,7 @@ workspace = \"~/workspace\"
 [ai]
 default_provider = "codex"
 fallback_provider = "local"
+default_profile = ""
 
 [ai.default_task_provider]
 review = "claude"
@@ -143,6 +156,18 @@ def load_config() -> MasconConfig:
             enabled=bool(raw_provider.get("enabled", True)),
             model=str(raw_provider.get("model", "")),
         )
+    raw_profiles = dict(ai_data.get("profiles", {}))
+    profiles: dict[str, AiProfileConfig] = {}
+    for name, raw_value in raw_profiles.items():
+        raw_profile = dict(raw_value)
+        profiles[str(name)] = AiProfileConfig(
+            type=str(raw_profile.get("type", "ollama")),
+            label=str(raw_profile.get("label", "")),
+            model=str(raw_profile.get("model", "")),
+            model_path=str(raw_profile.get("model_path", "")),
+            command=str(raw_profile.get("command", "")),
+            base_url=str(raw_profile.get("base_url", "")),
+        )
     return MasconConfig(
         profile=str(data.get("profile", "default")),
         mode=str(data.get("mode", "work")),
@@ -152,8 +177,10 @@ def load_config() -> MasconConfig:
         ai=AiConfig(
             default_provider=str(ai_data.get("default_provider", "codex")),
             fallback_provider=str(ai_data.get("fallback_provider", "local")),
+            default_profile=str(ai_data.get("default_profile", "")),
             default_task_provider=default_task_provider,
             providers=providers,
+            profiles=profiles,
         ),
     )
 
@@ -177,6 +204,7 @@ def build_config_toml(config: MasconConfig) -> str:
     lines.append("[ai]")
     lines.append(f'default_provider = "{toml_escape(config.ai.default_provider)}"')
     lines.append(f'fallback_provider = "{toml_escape(config.ai.fallback_provider)}"')
+    lines.append(f'default_profile = "{toml_escape(config.ai.default_profile)}"')
     lines.append("")
     lines.append("[ai.default_task_provider]")
     for key, value in config.ai.default_task_provider.items():
@@ -189,6 +217,20 @@ def build_config_toml(config: MasconConfig) -> str:
         lines.append(f'enabled = {"true" if provider.enabled else "false"}')
         if provider.model:
             lines.append(f'model = "{toml_escape(provider.model)}"')
+        lines.append("")
+    for name, profile in config.ai.profiles.items():
+        lines.append(f"[ai.profiles.{name}]")
+        lines.append(f'type = "{toml_escape(profile.type)}"')
+        if profile.model:
+            lines.append(f'model = "{toml_escape(profile.model)}"')
+        if profile.model_path:
+            lines.append(f'model_path = "{toml_escape(profile.model_path)}"')
+        if profile.command:
+            lines.append(f'command = "{toml_escape(profile.command)}"')
+        if profile.base_url:
+            lines.append(f'base_url = "{toml_escape(profile.base_url)}"')
+        if profile.label:
+            lines.append(f'label = "{toml_escape(profile.label)}"')
         lines.append("")
     return "\n".join(lines)
 

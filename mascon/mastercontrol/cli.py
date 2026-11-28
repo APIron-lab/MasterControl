@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import atexit
 import argparse
+from dataclasses import dataclass
 import os
 from pathlib import Path
 import shlex
@@ -82,6 +83,11 @@ def print_banner() -> None:
     print(TITLE_TEXT.center(get_terminal_width()))
 
 
+@dataclass(slots=True)
+class ReplState:
+    cwd: Path
+
+
 def get_mascon_version() -> str:
     try:
         return str(package_version)
@@ -106,6 +112,9 @@ def repl_top_level_commands() -> list[str]:
         "help",
         "exit",
         "quit",
+        "cd",
+        "pwd",
+        "ll",
         "start",
         "doctor",
         "repo",
@@ -139,6 +148,13 @@ def repl_profile_names() -> list[str]:
         return []
 
 
+def repl_jump_names() -> list[str]:
+    try:
+        return sorted(load_config().jumps)
+    except Exception:
+        return []
+
+
 def repl_completion_candidates(line_buffer: str, text: str, begin_idx: int, end_idx: int) -> list[str]:
     del end_idx
     try:
@@ -151,15 +167,10 @@ def repl_completion_candidates(line_buffer: str, text: str, begin_idx: int, end_
         return [cmd for cmd in repl_top_level_commands() if cmd.startswith(text)]
 
     if len(tokens) == 1 and tokens[0] == "jump" and expect_new_token:
-        names = []
-        try:
-            names = sorted(load_config().jumps)
-        except Exception:
-            pass
-        return [cmd for cmd in ["list", "add", "remove", *names] if cmd.startswith(text)]
+        return [cmd for cmd in ["list", "add", "remove", *repl_jump_names()] if cmd.startswith(text)]
 
     if len(tokens) == 1 and not expect_new_token:
-        return [cmd for cmd in repl_top_level_commands() if cmd.startswith(text)]
+        return [cmd for cmd in [*repl_top_level_commands(), "cd", "pwd", "ll"] if cmd.startswith(text)]
 
     if tokens[0] != "ai":
         return []
@@ -182,12 +193,7 @@ def repl_completion_candidates(line_buffer: str, text: str, begin_idx: int, end_
 
     if len(tokens) == 2 and tokens[0] == "jump" and not expect_new_token:
         reserved = ["list", "add", "remove"]
-        names = []
-        try:
-            names = sorted(load_config().jumps)
-        except Exception:
-            pass
-        return [value for value in [*reserved, *names] if value.startswith(text)]
+        return [value for value in [*reserved, *repl_jump_names()] if value.startswith(text)]
 
     return []
 
@@ -244,6 +250,104 @@ def repl_expand_bare_command(raw: str) -> list[str]:
     if len(tokens) == 1 and tokens[0] in {"ai", "repo", "aws", "path", "jump"}:
         return ["mascon", tokens[0], "--help"]
     return ["mascon", *tokens]
+
+
+def repl_initial_state(config: MasconConfig) -> ReplState:
+    return ReplState(cwd=config.workspace_path)
+
+
+def shorten_repl_path(path: Path) -> str:
+    home = Path.home().resolve()
+    resolved = path.resolve()
+    try:
+        relative = resolved.relative_to(home)
+        return str(Path("~") / relative)
+    except ValueError:
+        return str(resolved)
+
+
+def repl_current_label(path: Path, config: MasconConfig) -> str:
+    resolved = path.resolve()
+    for name, jump_path in config.jumps.items():
+        if expand_path(jump_path) == resolved:
+            return name
+    return resolved.name or str(resolved)
+
+
+def repl_prompt(state: ReplState, config: MasconConfig) -> str:
+    return f"mascon[{repl_current_label(state.cwd, config)}]:{shorten_repl_path(state.cwd)}> "
+
+
+def repl_change_directory(state: ReplState, target: str, base_dir: Path | None = None) -> Path:
+    raw_target = target.strip() if target.strip() else "~"
+    if raw_target.startswith("~"):
+        destination = expand_path(raw_target)
+    else:
+        origin = (base_dir or state.cwd).resolve()
+        destination = (origin / raw_target).resolve() if not Path(raw_target).is_absolute() else Path(raw_target).resolve()
+    if not destination.exists():
+        raise RuntimeError(f"Directory not found: {destination}")
+    if not destination.is_dir():
+        raise RuntimeError(f"Not a directory: {destination}")
+    state.cwd = destination
+    return destination
+
+
+def repl_jump_to(state: ReplState, config: MasconConfig, name: str) -> Path:
+    if name not in config.jumps:
+        raise RuntimeError(f"Unknown jump: {name}")
+    return repl_change_directory(state, config.jumps[name], base_dir=Path("/"))
+
+
+def run_cli_in_directory(argv: list[str], cwd: Path) -> int:
+    previous = Path.cwd()
+    try:
+        os.chdir(cwd)
+        return run_cli(argv)
+    finally:
+        os.chdir(previous)
+
+
+def run_repl_shell_command(raw: str, cwd: Path) -> int:
+    command = raw.strip()
+    if command == "ll":
+        command = "ls -alF"
+    completed = subprocess.run(command, shell=True, cwd=str(cwd), executable="/bin/bash")
+    return int(completed.returncode)
+
+
+def repl_handle_internal_command(raw: str, state: ReplState, config: MasconConfig) -> bool:
+    try:
+        tokens = shlex.split(raw)
+    except ValueError as exc:
+        print(f"ERROR: {exc}")
+        return True
+
+    if not tokens:
+        return True
+
+    if tokens[0] == "pwd":
+        print(state.cwd)
+        return True
+
+    if tokens[0] == "cd":
+        target = tokens[1] if len(tokens) > 1 else "~"
+        try:
+            destination = repl_change_directory(state, target)
+            print(f"Current location: {destination}")
+        except RuntimeError as exc:
+            print(f"ERROR: {exc}")
+        return True
+
+    if tokens[0] == "jump" and len(tokens) == 2 and tokens[1] not in {"list", "add", "remove"}:
+        try:
+            destination = repl_jump_to(state, config, tokens[1])
+            print(f"Current location: {destination}")
+        except RuntimeError as exc:
+            print(f"ERROR: {exc}")
+        return True
+
+    return False
 
 
 def get_terminal_width(default: int = 80) -> int:
@@ -1048,11 +1152,13 @@ def cmd_start(args: argparse.Namespace) -> int:
 
 def interactive_loop() -> None:
     setup_repl_readline()
+    config = load_config()
+    state = repl_initial_state(config)
     try:
         while True:
             history_before = readline.get_current_history_length() if readline is not None else 0
             try:
-                raw = input("mascon> ").strip()
+                raw = input(repl_prompt(state, load_config())).strip()
             except (EOFError, KeyboardInterrupt):
                 print()
                 return
@@ -1069,15 +1175,28 @@ def interactive_loop() -> None:
                 print("Cloud / AWS")
                 print("  aws whoami | aws login | aws summary | aws profile")
                 print("Workspace")
-                print("  repo check | repo dirty | repo scan | jump <name> | jump list | jump add <name> <path> | jump remove <name> | open . | path win . | path wsl .")
+                print("  repo check | repo dirty | repo scan | jump <name> | jump list | jump add <name> <path> | jump remove <name> | cd <path> | pwd | open . | path win . | path wsl .")
                 print("Tools")
                 print('  codex | codex ask "..."')
+                print("Shell fallback")
+                print("  Other commands run in the current location shown in the prompt.")
+                print("  Examples: ls, ll, git status, pytest")
+                print("  Note: shell built-ins and aliases may differ from your normal interactive shell.")
+                continue
+            config = load_config()
+            if repl_handle_internal_command(raw, state, config):
                 continue
             argv = repl_expand_bare_command(raw)
             try:
-                code = run_cli(argv)
-                if code != 0:
-                    print(f"Command exited with status {code}")
+                top_level = argv[1] if len(argv) > 1 else ""
+                if top_level in {"init", "doctor", "repo", "aws", "ai", "path", "open", "jump", "codex", "start"}:
+                    code = run_cli_in_directory(argv, state.cwd)
+                    if code != 0:
+                        print(f"Command exited with status {code}")
+                else:
+                    code = run_repl_shell_command(raw, state.cwd)
+                    if code != 0:
+                        print(f"Command exited with status {code}")
             except SystemExit as exc:
                 if int(exc.code or 0) != 0:
                     print(f"Command exited with status {exc.code}")
