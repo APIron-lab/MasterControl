@@ -3,9 +3,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
+import re
 
-from .config import AiConfig, AiProviderConfig, MasconConfig, expand_path
-from .services import DoctorItem, which, run_cmd
+from .config import AiConfig, AiProfileConfig, AiProviderConfig, MasconConfig, expand_path
+from .services import DoctorItem, run_cmd, which
 
 
 @dataclass(slots=True)
@@ -43,6 +44,18 @@ class ProviderStatus:
     command: str
     model: str
     detail: str
+
+
+@dataclass(slots=True)
+class LocalModelCandidate:
+    runtime: str
+    title: str
+    model: str = ""
+    model_path: str = ""
+    command: str = ""
+    base_url: str = ""
+    available: bool = False
+    detail: str = ""
 
 
 class BaseCliProvider:
@@ -193,6 +206,155 @@ def run_ai_prompt(config: MasconConfig, provider_name: str, prompt: str) -> AiRe
     return provider.run(AiRequest(task="run", prompt=prompt))
 
 
+def _ollama_base_url() -> str:
+    return "http://127.0.0.1:11434"
+
+
+def detect_ollama_candidates() -> list[LocalModelCandidate]:
+    command = "ollama"
+    if not which(command):
+        return []
+    result = run_cmd([command, "list"])
+    if not result.ok:
+        return [
+            LocalModelCandidate(
+                runtime="ollama",
+                title="ollama",
+                command=command,
+                base_url=_ollama_base_url(),
+                available=False,
+                detail=result.stderr or result.stdout or "ollama list failed",
+            )
+        ]
+    lines = [line for line in result.stdout.splitlines() if line.strip()]
+    if len(lines) <= 1:
+        return []
+    candidates: list[LocalModelCandidate] = []
+    for line in lines[1:]:
+        model = line.split()[0]
+        candidates.append(
+            LocalModelCandidate(
+                runtime="ollama",
+                title=f"ollama:{model}",
+                model=model,
+                command=command,
+                base_url=_ollama_base_url(),
+                available=True,
+                detail="model available via ollama",
+            )
+        )
+    return candidates
+
+
+def detect_llama_cpp_binaries() -> list[str]:
+    binaries = []
+    for name in ["llama-cli", "llama-server"]:
+        if which(name):
+            binaries.append(name)
+    return binaries
+
+
+def detect_llama_cpp_candidates() -> list[LocalModelCandidate]:
+    binaries = detect_llama_cpp_binaries()
+    search_dirs = [
+        Path.home() / "models",
+        Path.home() / "workspace" / "models",
+    ]
+    model_paths: list[Path] = []
+    for directory in search_dirs:
+        if not directory.exists():
+            continue
+        model_paths.extend(sorted(directory.rglob("*.gguf")))
+    candidates: list[LocalModelCandidate] = []
+    for model_path in model_paths:
+        candidates.append(
+            LocalModelCandidate(
+                runtime="llama.cpp",
+                title=f"llama.cpp:{model_path.name}",
+                model_path=str(model_path),
+                command=binaries[0] if binaries else "",
+                available=bool(binaries),
+                detail="llama.cpp model candidate",
+            )
+        )
+    return candidates
+
+
+def detect_local_candidates() -> list[LocalModelCandidate]:
+    return [*detect_ollama_candidates(), *detect_llama_cpp_candidates()]
+
+
+def slugify_profile_name(value: str) -> str:
+    slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", value.strip().lower()).strip("-")
+    return slug or "local-llm"
+
+
+def profile_display_target(profile: AiProfileConfig) -> str:
+    if profile.type == "ollama":
+        return profile.model
+    return profile.model_path
+
+
+def profile_summary(name: str, profile: AiProfileConfig, is_default: bool = False) -> str:
+    target = profile_display_target(profile)
+    default_text = " default" if is_default else ""
+    label = f" | {profile.label}" if profile.label else ""
+    return f"{name} | {profile.type}{default_text} | {target}{label}"
+
+
+def resolve_profile_name(config: MasconConfig, explicit_profile: str | None = None) -> str:
+    if explicit_profile:
+        return explicit_profile
+    if config.ai.default_profile:
+        return config.ai.default_profile
+    if config.ai.profiles:
+        return next(iter(config.ai.profiles))
+    raise RuntimeError("No AI profiles are registered. Run `mascon ai register` first.")
+
+
+def resolve_profile(config: MasconConfig, explicit_profile: str | None = None) -> tuple[str, AiProfileConfig]:
+    name = resolve_profile_name(config, explicit_profile=explicit_profile)
+    profile = config.ai.profiles.get(name)
+    if profile is None:
+        raise RuntimeError(f"Unknown AI profile: {name}")
+    return name, profile
+
+
+def run_profile_prompt(config: MasconConfig, prompt: str, explicit_profile: str | None = None) -> AiResponse:
+    name, profile = resolve_profile(config, explicit_profile=explicit_profile)
+    if profile.type == "ollama":
+        command = profile.command or "ollama"
+        if not which(command):
+            raise RuntimeError(f"Ollama command not found: {command}")
+        result = run_cmd([command, "run", profile.model, prompt])
+    elif profile.type == "llama.cpp":
+        command = profile.command or "llama-cli"
+        if not which(command):
+            raise RuntimeError(f"llama.cpp command not found: {command}")
+        model_path = expand_path(profile.model_path)
+        if not model_path.exists():
+            raise RuntimeError(f"Model path not found: {model_path}")
+        result = run_cmd([command, "-m", str(model_path), "-p", prompt, "-n", "256"])
+    else:
+        raise RuntimeError(f"Unsupported profile type: {profile.type}")
+    return AiResponse(
+        provider=name,
+        ok=result.ok,
+        stdout=result.stdout,
+        stderr=result.stderr,
+        exit_code=result.code,
+    )
+
+
+def build_chat_prompt(history: list[tuple[str, str]], user_message: str) -> str:
+    lines = ["You are a helpful local development assistant."]
+    for role, content in history:
+        lines.append(f"{role}: {content}")
+    lines.append(f"user: {user_message}")
+    lines.append("assistant:")
+    return "\n".join(lines)
+
+
 def collect_ai_doctor(config: MasconConfig) -> tuple[list[DoctorItem], list[str]]:
     items: list[DoctorItem] = [ai_doctor_item("ai config", "ok", "loaded")]
     suggestions: list[str] = []
@@ -201,10 +363,10 @@ def collect_ai_doctor(config: MasconConfig) -> tuple[list[DoctorItem], list[str]
     for status in statuses:
         enabled_label = "enabled" if status.enabled else "disabled"
         if not status.enabled:
-            items.append(ai_doctor_item(f"{status.name}", "warn", f"{enabled_label}, {status.type}"))
+            items.append(ai_doctor_item(status.name, "warn", f"{enabled_label}, {status.type}"))
             continue
         if status.available:
-            items.append(ai_doctor_item(f"{status.name}", "ok", f"{status.type}, available"))
+            items.append(ai_doctor_item(status.name, "ok", f"{status.type}, available"))
         else:
             severity = "warn"
             detail = f"{status.type}, {status.detail}"
@@ -213,13 +375,25 @@ def collect_ai_doctor(config: MasconConfig) -> tuple[list[DoctorItem], list[str]
                 suggestions.append("Set `ai.providers.local.model` in config.")
             else:
                 suggestions.append(f"Install or expose `{status.command}` in PATH.")
-            items.append(ai_doctor_item(f"{status.name}", severity, detail))
+            items.append(ai_doctor_item(status.name, severity, detail))
 
         if status.type == "ollama":
             if status.model:
                 items.append(ai_doctor_item("local model", "ok", status.model))
             else:
                 items.append(ai_doctor_item("local model", "fail", "model not configured"))
+
+    if config.ai.profiles:
+        items.append(ai_doctor_item("profiles", "ok", f"{len(config.ai.profiles)} registered"))
+        if config.ai.default_profile:
+            if config.ai.default_profile in config.ai.profiles:
+                items.append(ai_doctor_item("default profile", "ok", config.ai.default_profile))
+            else:
+                items.append(ai_doctor_item("default profile", "fail", f"missing: {config.ai.default_profile}"))
+                suggestions.append("Run `mascon ai use <name>` to choose a valid default profile.")
+    else:
+        items.append(ai_doctor_item("profiles", "warn", "no local AI profiles registered"))
+        suggestions.append("Run `mascon ai register` to add a local model profile.")
 
     if not statuses:
         items.append(ai_doctor_item("providers", "fail", "no AI providers configured"))

@@ -23,8 +23,13 @@ from mastercontrol.cli import (
     get_mascon_version,
     interactive_loop,
     maybe_record_repl_history,
+    repl_change_directory,
+    repl_handle_internal_command,
+    repl_initial_state,
+    repl_prompt,
     repl_expand_bare_command,
     repl_completion_candidates,
+    run_repl_shell_command,
     show_dashboard,
 )
 from mastercontrol.config import AiConfig, AiProfileConfig, MasconConfig
@@ -387,6 +392,10 @@ class ReplTests(unittest.TestCase):
         self.assertIn("ai", candidates)
         self.assertIn("aws", candidates)
 
+    def test_repl_completion_suggests_internal_shell_helpers(self) -> None:
+        candidates = repl_completion_candidates("p", "p", 0, 1)
+        self.assertIn("pwd", candidates)
+
     def test_repl_completion_suggests_ai_subcommands(self) -> None:
         candidates = repl_completion_candidates("ai r", "r", 3, 4)
         self.assertIn("register", candidates)
@@ -422,12 +431,73 @@ class ReplTests(unittest.TestCase):
     def test_interactive_loop_dispatches_to_run_cli(self) -> None:
         with (
             patch("mastercontrol.cli.setup_repl_readline"),
+            patch("mastercontrol.cli.load_config", return_value=MasconConfig(workspace="~/workspace")),
             patch("builtins.input", side_effect=["ai list", "exit"]),
             patch("mastercontrol.cli.run_cli", return_value=0) as run_cli_mock,
+            patch("mastercontrol.cli.run_cli_in_directory", return_value=0) as run_dir_mock,
         ):
             interactive_loop()
 
-        run_cli_mock.assert_called_once_with(["mascon", "ai", "list"])
+        run_cli_mock.assert_not_called()
+        run_dir_mock.assert_called_once()
+
+    def test_repl_initial_state_uses_workspace(self) -> None:
+        config = MasconConfig(workspace="~/workspace")
+        state = repl_initial_state(config)
+        self.assertEqual(state.cwd, config.workspace_path)
+
+    def test_repl_prompt_shows_label_and_short_path(self) -> None:
+        config = MasconConfig(workspace="~/workspace", jumps={"workspace": "~/workspace"})
+        state = repl_initial_state(config)
+        prompt = repl_prompt(state, config)
+        self.assertIn("mascon[workspace]:", prompt)
+        self.assertIn("~/workspace", prompt)
+
+    def test_repl_jump_changes_directory(self) -> None:
+        config = MasconConfig(workspace="~/workspace", jumps={"workspace": "~/workspace"})
+        state = repl_initial_state(config)
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            handled = repl_handle_internal_command("jump workspace", state, config)
+
+        self.assertTrue(handled)
+        self.assertEqual(state.cwd, config.workspace_path)
+        self.assertIn("Current location:", stdout.getvalue())
+
+    def test_repl_cd_relative_and_pwd(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            child = root / "child"
+            child.mkdir()
+            state = type("State", (), {"cwd": root})()
+            changed = repl_change_directory(state, "child")
+            self.assertEqual(changed, child.resolve())
+            self.assertEqual(state.cwd, child.resolve())
+
+            stdout = io.StringIO()
+            with redirect_stdout(stdout):
+                handled = repl_handle_internal_command("pwd", state, MasconConfig())
+            self.assertTrue(handled)
+            self.assertIn(str(child.resolve()), stdout.getvalue())
+
+    def test_repl_shell_fallback_runs_in_current_directory(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            cwd = Path(tmpdir)
+            with patch("mastercontrol.cli.subprocess.run", return_value=type("Done", (), {"returncode": 0})()) as run_mock:
+                code = run_repl_shell_command("git status", cwd)
+
+        self.assertEqual(code, 0)
+        run_mock.assert_called_once()
+        self.assertEqual(run_mock.call_args.kwargs["cwd"], str(cwd))
+        self.assertEqual(run_mock.call_args.kwargs["executable"], "/bin/bash")
+
+    def test_repl_ll_maps_to_ls_al_f(self) -> None:
+        with TemporaryDirectory() as tmpdir:
+            cwd = Path(tmpdir)
+            with patch("mastercontrol.cli.subprocess.run", return_value=type("Done", (), {"returncode": 0})()) as run_mock:
+                run_repl_shell_command("ll", cwd)
+
+        self.assertEqual(run_mock.call_args.args[0], "ls -alF")
 
     def test_repl_expand_bare_command_routes_to_help(self) -> None:
         self.assertEqual(repl_expand_bare_command("ai"), ["mascon", "ai", "--help"])
